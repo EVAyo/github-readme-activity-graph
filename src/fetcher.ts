@@ -1,12 +1,14 @@
-import axios, { AxiosResponse } from 'axios';
-import * as dotenv from 'dotenv';
 import moment from 'moment';
 import { Query, UserDetails, Week, ContributionDay, ResponseOfApi } from 'src/interfaces/interface';
 
-dotenv.config();
-
 export class Fetcher {
-    constructor(private readonly username: string) {}
+    private readonly username: string;
+    private readonly token: string | undefined;
+    // token defaults to process.env.TOKEN (Node); the Cloudflare Worker passes its TOKEN secret
+    constructor(username: string, token?: string) {
+        this.username = username;
+        this.token = token ?? process.env.TOKEN;
+    }
 
     private getGraphQLQuery(from: string, to: string) {
         return {
@@ -35,21 +37,28 @@ export class Fetcher {
         };
     }
 
-    private async fetch(graphQLQuery: Query): Promise<AxiosResponse<ResponseOfApi>> {
-        return axios({
-            url: 'https://api.github.com/graphql',
+    // Uses the built-in fetch (Node 18+ and Cloudflare Workers) instead of axios
+    private async fetch(graphQLQuery: Query): Promise<{ data: ResponseOfApi }> {
+        const response = await fetch('https://api.github.com/graphql', {
             method: 'POST',
             headers: {
-                Authorization: `bearer ${process.env.TOKEN}`,
+                Authorization: `bearer ${this.token}`,
+                'Content-Type': 'application/json',
+                // GitHub rejects API requests without a User-Agent (fetch doesn't set one in Workers)
+                'User-Agent': 'github-readme-activity-graph',
             },
-            data: graphQLQuery,
+            body: JSON.stringify(graphQLQuery),
         });
+        if (!response.ok) {
+            throw new Error(`GitHub API responded with status ${response.status}`);
+        }
+        return { data: (await response.json()) as ResponseOfApi };
     }
 
     public async fetchContributions(
         days: number,
         customFromDate?: string,
-        customToDate?: string
+        customToDate?: string,
     ): Promise<UserDetails | string> {
         let from = '',
             to = '';
@@ -65,42 +74,57 @@ export class Fetcher {
 
         try {
             const apiResponse = await this.fetch(this.getGraphQLQuery(from, to));
-            if (apiResponse.data.data.user === null)
-                return `Can't fetch any contribution. Please check your username 😬`;
-            else {
-                const userData: UserDetails = {
-                    contributions: [],
-                    name: apiResponse.data.data.user.name,
-                };
-                //filtering the week data from API response
-                const weeks =
-                    apiResponse.data.data.user.contributionsCollection.contributionCalendar.weeks;
-                // get day-contribution data
-                weeks.map((week: Week) =>
-                    week.contributionDays.map((contributionDay: ContributionDay) => {
-                        contributionDay.date = moment(contributionDay.date, moment.ISO_8601)
-                            .date()
-                            .toString();
-                        userData.contributions.push(contributionDay);
-                    })
-                );
 
-                // if 32nd entry is 0 means:
-                // either the day hasn't really started
-                // or the user hasn't contributed today
-                const length = userData.contributions.length;
-                if (!(customFromDate && customToDate)) {
-                    if (userData.contributions[length - 1].contributionCount === 0) {
-                        userData.contributions.pop();
-                    }
-                    const extra = userData.contributions.length - days;
-                    userData.contributions.splice(0, extra);
+            if (apiResponse.data.errors) {
+                console.error('API Error: ', apiResponse.data.errors);
+                if (apiResponse.data.errors[0].type === 'RATE_LIMITED') {
+                    console.log('GraphQL Error: API rate limit exceeded');
+                    return '💥 API rate limit exceeded. Please deploy your own instance.';
+                } else {
+                    return `Can't fetch any contribution. Please check your username 😬`;
                 }
-                return userData;
+            } else if (apiResponse.data.data) {
+                if (apiResponse.data.data.user === null)
+                    return `Can't fetch any contribution. Please check your username 😬`;
+                else {
+                    const userData: UserDetails = {
+                        contributions: [],
+                        name: apiResponse.data.data.user.name,
+                    };
+                    //filtering the week data from API response
+                    const weeks =
+                        apiResponse.data.data.user.contributionsCollection.contributionCalendar
+                            .weeks;
+                    // get day-contribution data
+                    weeks.map((week: Week) =>
+                        week.contributionDays.map((contributionDay: ContributionDay) => {
+                            contributionDay.date = moment(contributionDay.date, moment.ISO_8601)
+                                .date()
+                                .toString();
+                            userData.contributions.push(contributionDay);
+                        }),
+                    );
+
+                    // if 32nd entry is 0 means:
+                    // either the day hasn't really started
+                    // or the user hasn't contributed today
+                    const length = userData.contributions.length;
+                    if (!(customFromDate && customToDate)) {
+                        if (userData.contributions[length - 1].contributionCount === 0) {
+                            userData.contributions.pop();
+                        }
+                        const extra = userData.contributions.length - days;
+                        userData.contributions.splice(0, extra);
+                    }
+                    return userData;
+                }
+            } else {
+                console.error('Unexpected API response structure');
+                throw new Error('Unexpected API response structure');
             }
         } catch (error) {
             console.log('error: ', error);
-            return error;
+            return `Can't fetch any contribution. Please check your username 😬`;
         }
     }
 }
